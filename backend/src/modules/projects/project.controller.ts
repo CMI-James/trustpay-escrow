@@ -235,11 +235,10 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
       };
     });
 
-    const totalProjects = count || 0;
     const totalPages = Math.ceil(totalProjects / limit) || 1;
 
     return res.json({
-      projects: enrichedProjects,
+      projects,
       pagination: {
         page,
         limit,
@@ -251,7 +250,7 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
     });
   } catch (err: any) {
     logger.error('Unexpected error fetching projects:', err);
-    return res.status(500).json({ error: 'Internal server error' });
+    return res.status(500).json({ error: 'Failed to fetch projects' });
   }
 };
 
@@ -263,7 +262,7 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
  * role is never overwritten, then reads the row back by its exact address.
  * Returns null on any failure — callers must not fall back to another user.
  */
-export async function upsertUserIdByAddress(
+async function upsertUserIdByAddress(
   stellarAddress: string,
   role: 'client' | 'freelancer'
 ): Promise<string | null> {
@@ -295,12 +294,12 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     const validationResult = projectSchema.safeParse(req.body);
     if (!validationResult.success) {
       const errorMessages = validationResult.error.issues
-        .map(i => `${i.path.join('.') || 'field'}: ${i.message}`)
+        .map((i) => `${i.path.join('.') || 'field'}: ${i.message}`)
         .join(' | ');
       logger.warn(`Project creation validation failed: ${errorMessages}`);
-      return res.status(400).json({ 
-        error: `Validation failed: ${errorMessages}`, 
-        details: validationResult.error.issues 
+      return res.status(400).json({
+        error: `Validation failed: ${errorMessages}`,
+        details: validationResult.error.issues,
       });
     }
 
@@ -322,7 +321,7 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       yield_enabled,
       estimated_yield,
       blend_pool_address,
-      retainer_config
+      retainer_config,
     } = validationResult.data;
 
     // The client is always the authenticated wallet (#342). A body-supplied
@@ -348,6 +347,7 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     if (freelancer_address && sameAddress(freelancer_address, clientAddress)) {
       return res.status(400).json({ error: 'client_address and freelancer_address must be different wallets' });
     }
+    const clientAddress = sessionAddress;
 
     // Resolve users atomically. There is deliberately no fallback: if a row
     // cannot be resolved the request fails instead of assigning the project
@@ -448,8 +448,7 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       .single();
 
     if (error || !newProject) {
-      logger.error('Error inserting project to Supabase:', error);
-      return res.status(500).json({ error: 'Failed to create project', details: error });
+      return sendServerError(res, 'Failed to create project', error, error);
     }
 
     const milestones = req.body.milestones;
@@ -518,26 +517,17 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       project: enrichedProject,
     });
   } catch (err: any) {
-    logger.error('Unexpected error creating project:', err);
-    return res.status(500).json({
-      error: err.message || 'Failed to create project',
-      details: err.details || err.stack || err
-    });
+    return sendServerError(res, 'Failed to create project', err);
   }
 };
 
 export const getProjectById = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
   try {
-    const { id } = req.params;
+    const id = String(req.params.id);
+    const project = await projectRepository.findByIdWithRelations(id);
 
-    const { data: project, error: projectError } = await supabase
-      .from('projects')
-      .select('*')
-      .eq('id', id)
-      .single();
-
-    if (projectError || !project) {
-      logger.error(`Project not found for id ${id}:`, projectError);
+    if (!project) {
+      logger.error(`Project not found for id ${id}`);
       return res.status(404).json({ error: 'Project not found' });
     }
 
@@ -575,19 +565,11 @@ export const getProjectById = async (req: AuthenticatedRequest, res: Response): 
           usersMap[u.id] = u.stellar_address;
         }
       }
+      // Authorized private response must not be shared.
+      res.setHeader('Cache-Control', 'private, no-store');
     }
 
-    return res.json({
-      project: {
-        ...project,
-        client_address: project.client_id ? usersMap[project.client_id] : null,
-        freelancer_address: project.freelancer_id ? usersMap[project.freelancer_id] : null,
-        arbiter_address: project.arbiter_id ? usersMap[project.arbiter_id] : null,
-        milestones: milestones || [],
-        files: projectFiles || [],
-        attachments: (projectFiles || []).map((f) => f.file_url || f.file_name)
-      }
-    });
+    return res.json({ project });
   } catch (err: any) {
     logger.error('Unexpected error fetching project:', err);
     return res.status(500).json({ error: 'Internal server error' });
