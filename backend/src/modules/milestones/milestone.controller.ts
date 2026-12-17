@@ -15,6 +15,7 @@ import {
   ProjectParticipantsInfo,
   ProjectRole,
 } from '../../shared/utils/projectAccess.js';
+import { verifyOnChainMilestoneState } from '../../services/sorobanVerifier.service.js';
 
 export type MilestoneStatus = 'pending' | 'submitted' | 'in_revision' | 'approved' | 'disputed';
 
@@ -48,7 +49,7 @@ async function loadMilestoneContext(milestoneId: string, actor: string): Promise
 
   if (error || !milestone) return null;
 
-  const participants = await getProjectParticipants(milestone.project_id);
+  const participants = await getProjectParticipants(milestone.project_id, ['contract_id', 'project_id_onchain']);
   if (!participants) return null;
 
   return { milestone, participants, roles: getProjectRoles(actor, participants) };
@@ -220,6 +221,26 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
         error: `Illegal milestone status transition: '${currentStatus}' -> '${status}'`,
         allowed_from: rule.from,
       });
+    }
+
+    // For funded on-chain projects, verify Soroban Milestone.state before accepting direct
+    // off-chain 'approved' or 'submitted' writes (#360).
+    const onchainProjectId = participants.project?.project_id_onchain;
+    if (
+      onchainProjectId !== null &&
+      onchainProjectId !== undefined &&
+      (status === 'approved' || status === 'submitted')
+    ) {
+      const expectedStates = status === 'approved' ? (['Approved'] as const) : (['Submitted', 'Approved'] as const);
+      const verification = await verifyOnChainMilestoneState({
+        contractId: participants.project?.contract_id,
+        projectIdOnchain: onchainProjectId,
+        milestoneIndex: Number(milestone.milestone_index ?? 0),
+        expectedStates: [...expectedStates],
+      });
+      if (!verification.ok) {
+        return res.status(verification.status).json({ error: verification.error });
+      }
     }
 
     const updatePayload: Record<string, any> = { status };

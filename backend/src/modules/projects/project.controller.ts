@@ -1,8 +1,116 @@
 import { Request, Response } from 'express';
 import { supabase } from '../../config/supabase.js';
+import { env } from '../../config/env.js';
+import { redisCache } from '../../config/redis.js';
 import { logger } from '../../shared/utils/logger.js';
-import { projectSchema } from '../../shared/utils/validators.js';
+import {
+  normalizeStellarAddress,
+  projectSchema,
+  ProjectStatus,
+  updateProjectSchema,
+} from '../../shared/utils/validators.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
+import {
+  auditDenied,
+  getProjectParticipants,
+  getProjectRoles,
+  isPlatformArbiter,
+  ProjectRole,
+  sameAddress,
+} from '../../shared/utils/projectAccess.js';
+import { verifyOnChainProjectBinding } from '../../services/sorobanVerifier.service.js';
+
+const IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60;
+const projectIdempotencyMemory = new Map<string, { projectId: string; expiresAt: number }>();
+
+export function clearProjectIdempotencyStore(): void {
+  projectIdempotencyMemory.clear();
+}
+
+async function getIdempotentProjectId(scopedKey: string): Promise<string | null> {
+  if (redisCache.isReady()) {
+    const cached = await redisCache.get(`idempotency:project:${scopedKey}`);
+    if (cached) return cached;
+  }
+  const entry = projectIdempotencyMemory.get(scopedKey);
+  if (entry && entry.expiresAt > Date.now()) {
+    return entry.projectId;
+  }
+  if (entry) projectIdempotencyMemory.delete(scopedKey);
+  return null;
+}
+
+async function saveIdempotentProjectId(scopedKey: string, projectId: string): Promise<void> {
+  projectIdempotencyMemory.set(scopedKey, {
+    projectId,
+    expiresAt: Date.now() + IDEMPOTENCY_TTL_SECONDS * 1000,
+  });
+  if (redisCache.isReady()) {
+    await redisCache.set(`idempotency:project:${scopedKey}`, projectId, IDEMPOTENCY_TTL_SECONDS);
+  }
+}
+
+async function findExistingProjectByOnchainBinding(
+  contractId: string | null | undefined,
+  projectIdOnchain: number | string | bigint,
+  excludeProjectId?: string
+): Promise<any | null> {
+  const { data: candidates, error } = await supabase
+    .from('projects')
+    .select('*')
+    .eq('project_id_onchain', projectIdOnchain);
+
+  if (error || !Array.isArray(candidates) || candidates.length === 0) {
+    return null;
+  }
+
+  const targetOnchain = String(projectIdOnchain);
+  const effectiveContract = contractId || env.escrowContractId;
+
+  return (
+    candidates.find((row: any) => {
+      if (excludeProjectId && row.id === excludeProjectId) return false;
+      if (String(row.project_id_onchain) !== targetOnchain) return false;
+      const rowContract = row.contract_id || env.escrowContractId;
+      return rowContract === effectiveContract;
+    }) || null
+  );
+}
+
+async function loadEnrichedProjectResponse(project: any, clientAddress: string, freelancerAddress?: string | null) {
+  const { data: createdMilestones } = await supabase
+    .from('milestones')
+    .select('*')
+    .eq('project_id', project.id);
+
+  const { data: createdFiles } = await supabase
+    .from('project_files')
+    .select('*')
+    .eq('project_id', project.id);
+
+  return {
+    ...project,
+    client_address: clientAddress,
+    freelancer_address: freelancerAddress ?? null,
+    milestones: createdMilestones || [],
+    files: createdFiles || [],
+    attachments: (createdFiles || []).map((f: any) => f.file_url || f.file_name),
+  };
+}
+
+/**
+ * Compensating rollback for multi-table project creation when a child insert fails (#359).
+ * Removes any child rows and the parent project so no orphaned records remain.
+ */
+async function rollbackCreatedProject(projectId: string): Promise<void> {
+  try {
+    await supabase.from('project_files').delete().eq('project_id', projectId);
+    await supabase.from('milestones').delete().eq('project_id', projectId);
+    await supabase.from('projects').delete().eq('id', projectId);
+  } catch (rollbackErr: any) {
+    logger.error(`Failed to roll back partially created project ${projectId}:`, rollbackErr);
+  }
+}
 
 const getUserByAddress = async (address?: string) => {
   if (!address) return null;
@@ -257,7 +365,58 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       }
     }
 
-    // 3. Insert into projects table
+    // 2b. Idempotency-Key replay check (#359)
+    const rawIdempotencyKey = (req.header('Idempotency-Key') || req.header('idempotency-key') || '').trim();
+    const scopedIdempotencyKey = rawIdempotencyKey ? `${clientAddress}:${rawIdempotencyKey}` : '';
+    if (scopedIdempotencyKey) {
+      const existingProjectId = await getIdempotentProjectId(scopedIdempotencyKey);
+      if (existingProjectId) {
+        const { data: existingProject } = await supabase
+          .from('projects')
+          .select('*')
+          .eq('id', existingProjectId)
+          .maybeSingle();
+        if (existingProject && existingProject.client_id === userId) {
+          const enriched = await loadEnrichedProjectResponse(existingProject, clientAddress, freelancer_address || null);
+          return res.status(200).json({
+            message: 'Project already exists (idempotent replay)',
+            idempotent: true,
+            project: enriched,
+          });
+        }
+      }
+    }
+
+    // 2c. On-chain binding uniqueness & Soroban RPC verification (#359, #360)
+    const effectiveContractId = contract_id || (project_id_onchain !== undefined ? env.escrowContractId : undefined);
+    if (project_id_onchain !== undefined) {
+      const existingBound = await findExistingProjectByOnchainBinding(effectiveContractId, project_id_onchain);
+      if (existingBound) {
+        if (existingBound.client_id === userId) {
+          const enriched = await loadEnrichedProjectResponse(existingBound, clientAddress, freelancer_address || null);
+          return res.status(200).json({
+            message: 'Project already exists for this on-chain escrow',
+            idempotent: true,
+            project: enriched,
+          });
+        }
+        return res.status(409).json({
+          error: 'Conflict: (contract_id, project_id_onchain) is already linked to another project',
+        });
+      }
+
+      const verification = await verifyOnChainProjectBinding({
+        contractId: effectiveContractId,
+        projectIdOnchain: project_id_onchain,
+        expectedClientAddress: clientAddress,
+        expectedBudget: budget,
+      });
+      if (!verification.ok) {
+        return res.status(verification.status).json({ error: verification.error });
+      }
+    }
+
+    // 3. Insert into projects table (never silently strip on-chain/token columns on error — #359)
     const projectPayload: Record<string, any> = {
       title,
       description,
@@ -272,42 +431,21 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     };
 
     if (freelancerUserId) projectPayload.freelancer_id = freelancerUserId;
-    if (contract_id) projectPayload.contract_id = contract_id;
-    if (project_id_onchain !== undefined) projectPayload.project_id_onchain = project_id_onchain;
+    if (effectiveContractId) projectPayload.contract_id = effectiveContractId;
+    if (project_id_onchain !== undefined) {
+      projectPayload.project_id_onchain =
+        typeof project_id_onchain === 'bigint' ? project_id_onchain.toString() : project_id_onchain;
+    }
     if (yield_enabled !== undefined) projectPayload.yield_enabled = yield_enabled;
     if (estimated_yield !== undefined && estimated_yield > 0) projectPayload.estimated_yield = estimated_yield;
     if (blend_pool_address) projectPayload.blend_pool_address = blend_pool_address;
     if (retainer_config) projectPayload.retainer_config = retainer_config;
 
-    let newProject: any = null;
-    let { data: insertedProject, error } = await supabase
+    const { data: newProject, error } = await supabase
       .from('projects')
       .insert([projectPayload])
       .select()
       .single();
-
-    if (error && (error.message?.includes('schema cache') || error.message?.includes('column') || error.details?.includes('column'))) {
-      logger.warn('Supabase DB missing optional columns, falling back to basic project insert:', error.message);
-      delete projectPayload.yield_enabled;
-      delete projectPayload.estimated_yield;
-      delete projectPayload.blend_pool_address;
-      delete projectPayload.token;
-      delete projectPayload.token_address;
-      delete projectPayload.contract_id;
-      delete projectPayload.project_id_onchain;
-      delete projectPayload.retainer_config;
-
-      const fallbackResult = await supabase
-        .from('projects')
-        .insert([projectPayload])
-        .select()
-        .single();
-
-      insertedProject = fallbackResult.data;
-      error = fallbackResult.error;
-    }
-
-    newProject = insertedProject;
 
     if (error || !newProject) {
       logger.error('Error inserting project to Supabase:', error);
@@ -315,7 +453,7 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     }
 
     const milestones = req.body.milestones;
-    if (Array.isArray(milestones) && milestones.length > 0 && newProject) {
+    if (Array.isArray(milestones) && milestones.length > 0) {
       const milestonesToInsert = milestones.map((m: any, idx: number) => ({
         project_id: newProject.id,
         milestone_index: m.milestone_index ?? idx,
@@ -330,11 +468,19 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
         status: 'pending'
       }));
 
-      await supabase.from('milestones').insert(milestonesToInsert);
+      const { error: milestonesError } = await supabase.from('milestones').insert(milestonesToInsert);
+      if (milestonesError) {
+        logger.error('Error inserting milestones to Supabase, rolling back project:', milestonesError);
+        await rollbackCreatedProject(newProject.id);
+        return res.status(500).json({
+          error: `Failed to create project milestones: ${milestonesError.message || JSON.stringify(milestonesError)}`,
+          details: milestonesError,
+        });
+      }
     }
 
     const attachments = req.body.attachments;
-    if (Array.isArray(attachments) && attachments.length > 0 && newProject) {
+    if (Array.isArray(attachments) && attachments.length > 0) {
       const filesToInsert = attachments.map((fileItem: any) => {
         const isObj = typeof fileItem === 'object' && fileItem !== null;
         const fileName = isObj ? fileItem.name || fileItem.file_name : String(fileItem);
@@ -352,7 +498,8 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       });
       const { error: filesError } = await supabase.from('project_files').insert(filesToInsert);
       if (filesError) {
-        logger.error('Error inserting project_files to Supabase:', filesError);
+        logger.error('Error inserting project_files to Supabase, rolling back project:', filesError);
+        await rollbackCreatedProject(newProject.id);
         return res.status(500).json({
           error: `Failed to attach project files: ${filesError.message || JSON.stringify(filesError)}`,
           details: filesError
@@ -360,26 +507,15 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       }
     }
 
-    const { data: createdMilestones } = await supabase
-      .from('milestones')
-      .select('*')
-      .eq('project_id', newProject.id);
+    if (scopedIdempotencyKey) {
+      await saveIdempotentProjectId(scopedIdempotencyKey, newProject.id);
+    }
 
-    const { data: createdFiles } = await supabase
-      .from('project_files')
-      .select('*')
-      .eq('project_id', newProject.id);
+    const enrichedProject = await loadEnrichedProjectResponse(newProject, clientAddress, freelancer_address || null);
 
     return res.status(201).json({
       message: 'Project created successfully',
-      project: {
-        ...newProject,
-        client_address: clientAddress,
-        freelancer_address: freelancer_address || null,
-        milestones: createdMilestones || [],
-        files: createdFiles || [],
-        attachments: (createdFiles || []).map((f) => f.file_url || f.file_name)
-      }
+      project: enrichedProject,
     });
   } catch (err: any) {
     logger.error('Unexpected error creating project:', err);
@@ -546,7 +682,7 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
       return res.status(400).json({ error: 'No updatable fields provided' });
     }
 
-    const participants = await getProjectParticipants(id, ['status', 'contract_id', 'project_id_onchain']);
+    const participants = await getProjectParticipants(id, ['status', 'contract_id', 'project_id_onchain', 'budget']);
     if (!participants) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -600,6 +736,24 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
       } else if (!BINDABLE_STATUSES.includes(currentStatus)) {
         return res.status(409).json({ error: `project_id_onchain cannot be bound while project is '${currentStatus}'` });
       } else {
+        const effectiveContractId = updatePayload.contract_id ?? project.contract_id ?? env.escrowContractId;
+        const alreadyClaimed = await findExistingProjectByOnchainBinding(effectiveContractId, project_id_onchain, id);
+        if (alreadyClaimed) {
+          return res.status(409).json({
+            error: 'Conflict: (contract_id, project_id_onchain) is already linked to another project',
+          });
+        }
+
+        const verification = await verifyOnChainProjectBinding({
+          contractId: effectiveContractId,
+          projectIdOnchain: project_id_onchain,
+          expectedClientAddress: actor,
+          expectedBudget: project.budget,
+        });
+        if (!verification.ok) {
+          return res.status(verification.status).json({ error: verification.error });
+        }
+
         updatePayload.project_id_onchain =
           typeof project_id_onchain === 'bigint' ? project_id_onchain.toString() : project_id_onchain;
       }
